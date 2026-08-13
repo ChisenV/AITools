@@ -67,8 +67,8 @@ def collect_img(input_dir, output_dir):
 
 
 if __name__ == '__main__':
-    input_dir = r"E:\ds\ColorRing\collect\爱能科6.2号色坏学习RunTime"
-    output_dir = r"E:\ds\ColorRing\collect\ColorRing_20260603"
+    input_dir = r"E:\ds\ColorRing\collect\H610-12703-00-B01\RunTime"
+    output_dir = r"E:\ds\ColorRing\collect\ColorRing_20260806"
     # collect_img(input_dir, output_dir)
 
     # top_dir = Path(r"E:\python_ai_dataset\ColorRing\annoed")
@@ -80,5 +80,5 @@ if __name__ == '__main__':
     # rename(output_dir2, id_offset, include_yolo_label=False)
 
     # 2. 可视化标注好的数据
-    anno_dir = r"E:\ds\ColorRing\anno\ColorRing_20260626"
+    anno_dir = r"E:\ds\ColorRing\anno\ColorRing_20260806"
     cate = convert_coco2yolo_cr_dataset(anno_dir)

@@ -23,7 +23,7 @@ from AITools.comp.processor import VisualizeOCRDataset
 
 SEP_CHAR = "."
 RENAME_LIST_FILE = "rename_list.txt"
-date_num = int(datetime.now().strftime("%Y%m%d"))
+date_num = int(datetime.now().strftime("%Y%m%d")) # 20260706
 unidirect_char = ['a', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'r', 's', 't', 'v', 'y',
                   'A', 'D', 'F', 'G', 'J', 'K', 'L', 'R', 'T', 'V', 'Y',
                   '2', '4', '5', '7', '!', '@', '#', '$', '%', '^', '&', '*']
@@ -585,6 +585,7 @@ def ocr_det_process_v2():
     # 以stable的标注数据为标准，标准标注数据会覆盖基础数据
     stable_label_dir = top_dir / "Stable" / "categorized_20260303"
     # 处理后的衍生最终版本
+    # date_num = 20260706
     derivative_dir = top_dir / "Derive" / f"derived_{date_num}"
     derivative_rotate_dir = top_dir / "Derive" / f"derived_{date_num}_rotate"
     # 分好训练验证测试集进行
@@ -918,12 +919,12 @@ def ocr_det_process_v2():
         # dump_ocr_dataset(ds, dst_dir, custom_image_label_op=for_AITrain, overwriting=True)
         # del ds, all_dirs
 
-    step1()
-    step2()
-    shutil.copy(reversible_list_file, derivative_dir)
-    shutil.copy(replace_list_file, derivative_dir)
-    reverse_OCRDatasetV2(str(derivative_dir), sample_rate=0.30)
-    # OCRDatesetV2_dump_for_AITrain([derivative_dir, rf"{derivative_dir}_reversible"], AITrain_dir)
+    # step1()
+    # step2()
+    # shutil.copy(reversible_list_file, derivative_dir)
+    # shutil.copy(replace_list_file, derivative_dir)
+    # reverse_OCRDatasetV2(str(derivative_dir), sample_rate=0.40)
+    OCRDatesetV2_dump_for_AITrain([derivative_dir, rf"{derivative_dir}_reversible_checked"], AITrain_dir)
 
 
 def rename_dir_images():
@@ -1236,7 +1237,9 @@ def ocr_rec_process():
 
 def ocr_rec_process_v2():
     ocr_det_derived = rf"E:\ds\OCR\anno\Det\Derive\derived_20260518"
+    ocr_det_reversible = rf"E:\ds\OCR\anno\Det\Derive\derived_20260706_reversible_checked"
     ocr_rec_stable = r"E:\ds\OCR\anno\Rec\Stable\categories_20260303"
+    ocr_rec_stable_reversed = r"E:\ds\OCR\anno\Rec\Stable\categories_20260706_reversible"
     ocr_rec_stable_AITrain = rf"E:\ds\OCR\anno\Rec\AITrain\categories_{date_num}"
     ocr_rec_expand = fr"E:\ds\OCR\anno\Rec\Expand\expand_{date_num}"
     ocr_rec_expand_AITrain = fr"E:\ds\OCR\anno\Rec\AITrain\expand_{date_num}"
@@ -1409,10 +1412,96 @@ def ocr_rec_process_v2():
             os.path.join(ocr_rec_reversed, "Label.txt")
         )
 
+    def matting_from_det():
+        all_dir = get_all_dir(ocr_det_reversible)
+        det_dataset_map = {
+            i: OCRDatasetV2(i, with_label=True, subject_to='label')
+            for i in all_dir
+        }
+        commonpath = os.path.commonpath(all_dir)
+
+        def expand_ratio(p):
+            if "SMT_EleCapacitors" in p:
+                return [0.2, 0.2, 0.15, 0.15]
+            elif "SMT_IC" in p or "SMT_IC" in p:
+                return [0.2, 0.2, 0.1, 0.1]
+            elif "SMT_Inductor" in p or "SMT_QFN" in p:
+                return [0.2, 0.2, 0.1, 0.1]
+            elif "SMT_Mosfet" in p:
+                return [0.3, 0.3, 0.35, 0.35]
+            elif "Others" in p or "SMT_Diode" in p:
+                return [0.3, 0.3, 0.25, 0.25]
+            else:
+                return [0.20, 0.20, 0.20, 0.20]
+
+        expand_datasets = {
+            path: box_random_expand(
+                dataset,
+                expand_ratio=expand_ratio(path),
+                expand_direction=["left", "right", "top", "bottom"],
+                seed=date_num
+            )
+            for path, dataset in tqdm(det_dataset_map.items(), desc="box random expand")
+        }
+
+        do_matting(expand_datasets, ocr_rec_stable_reversed, commonpath, offset=0)
+
+    def process_reverse_v2(offset):
+        all_dir = get_all_dir(ocr_rec_stable_reversed)
+        d = OCRRECDatasetV2(all_dir, with_label=True, subject_to='label')
+        commonpath = os.path.commonpath(all_dir)
+
+        _index = 0
+
+        def image_label_op(_dst_dir, _img_path: str, _label_data=None, _label_file=None, _label_op=None, index=None):
+            nonlocal _index
+            if not os.path.exists(_img_path):
+                print(f"img not exists: {_img_path}")
+                return
+            if not any(c in _label_data for c in unidirect_char):
+                return
+            img_path = Path(_img_path)
+            ext = img_path.suffix
+            parent = img_path.parent
+            uid = os.path.basename(img_path).split(SEP_CHAR)[1]
+            relative_parts = [uid] + str(parent).replace(commonpath, "").split(os.sep)[1:]
+            if not any("Type" in r for r in relative_parts):
+                relative_parts = relative_parts + ["Type0"]
+            name_parts = [f"MID{_index + offset}"]
+
+            # if index is not None:
+            _index += 1
+
+            if relative_parts:
+                name_parts.append(SEP_CHAR.join(relative_parts))
+
+            dirname = os.path.basename(_dst_dir)
+            _label_str = _label_data
+            name_parts.append("{" + sanitize_filename(_label_str) + "}")
+            basename = SEP_CHAR.join(name_parts) + ext
+
+            if _label_file is not None:
+                _label_file.write(f"{dirname}/{basename}\t{_label_str}\n")
+            shutil.copy(img_path, os.path.join(_dst_dir, basename))
+
+        dump_ocr_dataset(
+            d,
+            ocr_rec_reversed,
+            custom_image_label_op=image_label_op,
+        )
+        # union_label_all_OCRDatasetV2(f"{ocr_rec_reversed}/DIP_OCR")
+        union_label_all_OCRDatasetV2(ocr_rec_reversed)
+        union_label(
+            [os.path.join(i, "Label.txt") for i in det_paths_level1(ocr_rec_reversed)],
+            os.path.join(ocr_rec_reversed, "Label.txt")
+        )
+
     process_expand_p1()
     ofs = process_expand_p2(32350)
     # 可能需要手动去做非横向文字的图像旋转工作
-    process_reverse(ofs)
+    # process_reverse(ofs)
+    matting_from_det()
+    process_reverse_v2(ofs)
     OCRRECDatesetV2_dump_for_AITrain(ocr_rec_stable,
                                      ocr_rec_stable_AITrain, direct="to")
     OCRRECDatesetV2_dump_for_AITrain(ocr_rec_expand,

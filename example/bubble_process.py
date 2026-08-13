@@ -100,6 +100,12 @@ def convert_dataset2(dir_data, image_dirname="JPEGImages"):
                      label_dirname="labels-voc2yolo", categories={0: "UV_BUBBLE"})
     VisualizeYOLODataset(dy, os.path.join(dir_data, "vis-voc2yolo"))()
 
+def vis():
+    d = [r"E:\ds\Bubble\toTrain\Bubble_20260708\images\train"]
+    dy = YOLODataset(d,with_label=True,image_dirname="images",
+                     label_dirname="labels", categories={0: "UV_BUBBLE"})
+    VisualizeYOLODataset(dy, os.path.join(r"E:\ds\Bubble\toTrain\Bubble_20260708", "vis"))()
+
 def crop_img(dir_data):
     CropImages(
         dir_data,
@@ -145,9 +151,11 @@ if __name__ == "__main__":
     # next_idx = collect_all_dataset(dirs, offset=0)
     # print(f"{next_idx = }")
 
-    split_dataset(
-        dirs,
-        rf"E:\ds\Bubble\toTrain\Bubble_{date_num}",
-        "images",
-        "labels"
-    )
+    # split_dataset(
+    #     dirs,
+    #     rf"E:\ds\Bubble\toTrain\Bubble_{date_num}",
+    #     "images",
+    #     "labels"
+    # )
+
+    vis()

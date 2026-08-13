@@ -433,7 +433,7 @@ class CropImages(BaseProcessor):
 
     def deal_with_yolo_labels(self, orig_img_path, crop_img_path, orig_size, crop_pos, dump_empty=True):
         """处理多种YOLO格式标签"""
-        orig_label_path = F.img2label_path(orig_img_path)
+        orig_label_path = F.img2label_path(orig_img_path, image_dirname=os.path.basename(self.input_dir))
         if not os.path.exists(orig_label_path):
             return
 
@@ -463,7 +463,7 @@ class CropImages(BaseProcessor):
             processed = self._process_seg_v2(orig_lines, orig_w, orig_h, crop_x, crop_y, crop_w, crop_h)
             new_lines = processed if processed else []
 
-        new_label_path = F.img2label_path(crop_img_path)
+        new_label_path = F.img2label_path(crop_img_path, image_dirname=os.path.basename(self.output_dir))
         os.makedirs(os.path.dirname(new_label_path), exist_ok=True)
 
         if dump_empty:
