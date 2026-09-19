@@ -1,3 +1,4 @@
+import csv
 import os
 from pathlib import Path
 from typing import Any, Union, List
@@ -347,7 +348,9 @@ def parse_args():
 class CropImages(BaseProcessor):
     def __init__(self, input_dir, output_dir, w: int, h: int, *args, suffix='"{}__{}___{}".format(basename, j, i)',
                  fmt='png', cope_with_label=False, yolo_task='det', dump_empty=True, label_selector: callable = None,
-                 image_op: callable = None, **kwargs):
+                 image_op: callable = None, manifest_file=None, image_column='images',
+                 baseline_column='baseline', annotation_column='annotation',
+                 sample_id_column='sample_id', **kwargs):
         """
         Crop images in a directory and save them to another directory.
 
@@ -361,6 +364,12 @@ class CropImages(BaseProcessor):
             cope_with_label: whether to deal with labels
             yolo_task: yolo task type
             dump_empty: whether to dump empty label images
+            manifest_file: relationship manifest for a dual-image dataset. When set,
+                input_dir and output_dir are treated as dataset roots.
+            image_column: manifest column containing inspected image paths
+            baseline_column: manifest column containing baseline image paths
+            annotation_column: manifest column containing YOLO label paths
+            sample_id_column: manifest column containing unique sample identifiers
         """
         super().__init__(*args, **kwargs)
         self.input_dir = input_dir
@@ -374,6 +383,11 @@ class CropImages(BaseProcessor):
         self.yolo_task = yolo_task
         self.dump_empty = dump_empty
         self.label_selector = label_selector
+        self.manifest_file = manifest_file
+        self.image_column = image_column
+        self.baseline_column = baseline_column
+        self.annotation_column = annotation_column
+        self.sample_id_column = sample_id_column
         if image_op is None:
             def image_op(im):
                 return im
@@ -383,6 +397,9 @@ class CropImages(BaseProcessor):
         return self()
 
     def __call__(self, strict=True):
+        if self.manifest_file is not None:
+            return self._crop_dual_dataset(strict)
+
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
         print(f'Crop images in \n\t{self.input_dir} \nto \n\t{self.output_dir} \n'
@@ -397,45 +414,191 @@ class CropImages(BaseProcessor):
             # Mutil-language friendly imread
             image_path = os.path.join(self.input_dir, filename)
             image = F.imread(image_path)
-            _h, _w = self.h, self.w
-            if image.shape[0] < self.h or image.shape[1] < self.w:
-                if strict:
-                    raise ValueError('Crop area is larger than the image size')
-                else:
-                    _h = image.shape[0] if image.shape[0] < _h else _h
-                    _w = image.shape[1] if image.shape[1] < _w else _w
-            n = [0, 0]
-            s = [0, 0]
-            if (image.shape[0] % _h) / _h > 0.1:
-                n[0] = (image.shape[0] + _h - 1) // _h
-                s[0] = (image.shape[0] - _h) // (n[0] - 1) if n[0] > 1 else _h
-            else:
-                n[0] = image.shape[0] // _h
-                s[0] = _h
-            if (image.shape[1] % _w) / _w > 0.1:
-                n[1] = (image.shape[1] + _w - 1) // _w
-                s[1] = (image.shape[1] - _w) // (n[1] - 1) if n[1] > 1 else _w
-            else:
-                n[1] = image.shape[1] // _w
-                s[1] = _w
-            for r in range(0, n[0]):
-                for c in range(0, n[1]):
-                    i, j = r * s[0], c * s[1]
-                    # Mutil-language friendly imwrite
-                    crop_img_path = os.path.join(self.output_dir, str(eval(self.suffix)) + f".{self.format}")
-                    write = True
-                    if self.cope_with_label:
-                        write = self.deal_with_yolo_labels(image_path, crop_img_path, image.shape[:2],
-                                                           (j, i, _w, _h), self.dump_empty)
-                    if write or self.dump_empty:
-                        F.imwrite(crop_img_path, self.image_op(image[i:i + _h, j:j + _w]))
-                    pbar.set_postfix({'output': eval(self.suffix) + f".{self.format}"})
+            for j, i, _w, _h in self._iter_crop_boxes(image.shape[:2], strict):
+                # Mutil-language friendly imwrite
+                crop_img_path = os.path.join(self.output_dir, str(eval(self.suffix)) + f".{self.format}")
+                write = True
+                if self.cope_with_label:
+                    write = self.deal_with_yolo_labels(image_path, crop_img_path, image.shape[:2],
+                                                       (j, i, _w, _h), self.dump_empty)
+                if write or self.dump_empty:
+                    F.imwrite(crop_img_path, self.image_op(image[i:i + _h, j:j + _w]))
+                pbar.set_postfix({'output': eval(self.suffix) + f".{self.format}"})
 
-    def deal_with_yolo_labels(self, orig_img_path, crop_img_path, orig_size, crop_pos, dump_empty=True):
+    def _iter_crop_boxes(self, image_shape, strict):
+        """Yield crop boxes as (x, y, width, height)."""
+        image_h, image_w = image_shape
+        crop_h, crop_w = self.h, self.w
+        if image_h < crop_h or image_w < crop_w:
+            if strict:
+                raise ValueError('Crop area is larger than the image size')
+            crop_h = min(image_h, crop_h)
+            crop_w = min(image_w, crop_w)
+
+        counts = [0, 0]
+        strides = [0, 0]
+        for axis, (image_size, crop_size) in enumerate(((image_h, crop_h), (image_w, crop_w))):
+            if (image_size % crop_size) / crop_size > 0.1:
+                counts[axis] = (image_size + crop_size - 1) // crop_size
+                strides[axis] = ((image_size - crop_size) // (counts[axis] - 1)
+                                 if counts[axis] > 1 else crop_size)
+            else:
+                counts[axis] = image_size // crop_size
+                strides[axis] = crop_size
+
+        for row in range(counts[0]):
+            for column in range(counts[1]):
+                yield column * strides[1], row * strides[0], crop_w, crop_h
+
+    def _crop_dual_dataset(self, strict):
+        """Crop all image relationships declared by a manifest."""
+        dataset_root = Path(self.input_dir).resolve()
+        output_root = Path(self.output_dir).resolve()
+        manifest_path = Path(self.manifest_file)
+        if not manifest_path.is_absolute():
+            manifest_path = dataset_root / manifest_path
+
+        with open(manifest_path, 'r', encoding='utf-8-sig', newline='') as file:
+            reader = csv.DictReader(file)
+            fieldnames = reader.fieldnames or []
+            required = {self.image_column, self.baseline_column}
+            if self.cope_with_label:
+                required.add(self.annotation_column)
+            missing = required.difference(fieldnames)
+            if missing:
+                raise ValueError(f"Missing manifest columns: {sorted(missing)}")
+            relations = list(reader)
+
+        output_root.mkdir(parents=True, exist_ok=True)
+        written_patches = set()
+        label_results = {}
+        output_rows = []
+        for row_number, relation in enumerate(
+                tqdm(relations, desc='Cropping image pairs', ncols=128), start=2):
+            output_rows.extend(self._process_dual_relation(
+                relation=relation,
+                row_number=row_number,
+                dataset_root=dataset_root,
+                output_root=output_root,
+                written_patches=written_patches,
+                label_results=label_results,
+                strict=strict,
+            ))
+
+        output_manifest = output_root / manifest_path.name
+        temporary_manifest = output_manifest.with_suffix(output_manifest.suffix + '.tmp')
+        with open(temporary_manifest, 'w', encoding='utf-8-sig', newline='') as file:
+            writer = csv.DictWriter(file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(output_rows)
+        os.replace(temporary_manifest, output_manifest)
+        return output_rows
+
+    def _process_dual_relation(self, relation, row_number, dataset_root, output_root,
+                               written_patches, label_results, strict):
+        """Crop one manifest relationship and return its generated rows."""
+        image_path = self._resolve_dataset_path(
+            dataset_root, relation.get(self.image_column), row_number, self.image_column)
+        baseline_path = self._resolve_dataset_path(
+            dataset_root, relation.get(self.baseline_column), row_number, self.baseline_column)
+        annotation_path = None
+        if self.cope_with_label:
+            annotation_path = self._resolve_dataset_path(
+                dataset_root, relation.get(self.annotation_column), row_number, self.annotation_column)
+
+        image = F.imread(image_path)
+        baseline = F.imread(baseline_path)
+        if image is None or baseline is None:
+            raise ValueError(f"Failed to read image pair at manifest row {row_number}")
+        if image.shape[:2] != baseline.shape[:2]:
+            raise ValueError(
+                f"Image size mismatch at manifest row {row_number}: "
+                f"{image_path}={image.shape[:2]}, {baseline_path}={baseline.shape[:2]}"
+            )
+
+        rows = []
+        for x, y, crop_w, crop_h in self._iter_crop_boxes(image.shape[:2], strict):
+            image_output = self._dual_output_path(
+                image_path, dataset_root, output_root, x, y)
+            baseline_output = self._dual_output_path(
+                baseline_path, dataset_root, output_root, x, y)
+            annotation_output = None
+
+            if self.cope_with_label:
+                annotation_relative = annotation_path.relative_to(dataset_root)
+                annotation_output = (
+                    output_root / annotation_relative.parent /
+                    f"{image_output.stem}{annotation_path.suffix or '.txt'}"
+                )
+                label_key = (annotation_path, x, y, crop_w, crop_h)
+                if label_key not in label_results:
+                    label_results[label_key] = self.deal_with_yolo_labels(
+                        image_path,
+                        image_output,
+                        image.shape[:2],
+                        (x, y, crop_w, crop_h),
+                        self.dump_empty,
+                        orig_label_path=annotation_path,
+                        crop_label_path=annotation_output,
+                    )
+                if not label_results[label_key] and not self.dump_empty:
+                    continue
+
+            for source, destination in ((image, image_output), (baseline, baseline_output)):
+                if destination in written_patches:
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                crop = self.image_op(source[y:y + crop_h, x:x + crop_w])
+                if not F.imwrite(destination, crop):
+                    raise IOError(f"Failed to write cropped image: {destination}")
+                written_patches.add(destination)
+
+            output_relation = dict(relation)
+            output_relation[self.image_column] = image_output.relative_to(output_root).as_posix()
+            output_relation[self.baseline_column] = baseline_output.relative_to(output_root).as_posix()
+            if self.annotation_column in output_relation:
+                output_relation[self.annotation_column] = (
+                    annotation_output.relative_to(output_root).as_posix()
+                    if annotation_output is not None else ''
+                )
+            if self.sample_id_column in output_relation:
+                sample_id = output_relation[self.sample_id_column] or image_path.stem
+                output_relation[self.sample_id_column] = f"{sample_id}_x{x}_y{y}"
+            rows.append(output_relation)
+        return rows
+
+    @staticmethod
+    def _resolve_dataset_path(dataset_root, value, row_number, column):
+        """Resolve and validate one path stored in the manifest."""
+        if not value:
+            raise ValueError(f"Empty '{column}' value at manifest row {row_number}")
+        path = Path(value)
+        path = path if path.is_absolute() else dataset_root / path
+        path = path.resolve()
+        try:
+            path.relative_to(dataset_root)
+        except ValueError as error:
+            raise ValueError(
+                f"Manifest path escapes the dataset root at row {row_number}: {value}"
+            ) from error
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Missing '{column}' file at manifest row {row_number}: {path}")
+        return path
+
+    def _dual_output_path(self, source_path, dataset_root, output_root, x, y):
+        relative = source_path.relative_to(dataset_root)
+        filename = f"{source_path.stem}_x{x}_y{y}.{self.format}"
+        return output_root / relative.parent / filename
+
+    def deal_with_yolo_labels(self, orig_img_path, crop_img_path, orig_size, crop_pos, dump_empty=True,
+                              orig_label_path=None, crop_label_path=None):
         """处理多种YOLO格式标签"""
-        orig_label_path = F.img2label_path(orig_img_path, image_dirname=os.path.basename(self.input_dir))
+        if orig_label_path is None:
+            orig_label_path = F.img2label_path(
+                orig_img_path, image_dirname=os.path.basename(self.input_dir))
         if not os.path.exists(orig_label_path):
-            return
+            return False
 
         with open(orig_label_path, 'r', encoding='utf-8') as f:
             orig_lines = [line.strip() for line in f.readlines() if line.strip()]
@@ -463,7 +626,8 @@ class CropImages(BaseProcessor):
             processed = self._process_seg_v2(orig_lines, orig_w, orig_h, crop_x, crop_y, crop_w, crop_h)
             new_lines = processed if processed else []
 
-        new_label_path = F.img2label_path(crop_img_path, image_dirname=os.path.basename(self.output_dir))
+        new_label_path = crop_label_path or F.img2label_path(
+            crop_img_path, image_dirname=os.path.basename(self.output_dir))
         os.makedirs(os.path.dirname(new_label_path), exist_ok=True)
 
         if dump_empty:

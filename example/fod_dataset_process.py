@@ -25,7 +25,7 @@ cate_stable = {
 }
 
 def main(split_ratio=None, only_split=False):
-    ver = r"v4.8"
+    ver = r"v4.10"
     dataset_raw = r"E:\ds\Anomaly\anno"
     dataset_txt = rf"{dataset_raw}/图像裁剪方案.txt"
     cooking_dir = rf"E:\ds\Anomaly\processed\cooking\fod_{date_num}_{ver}"
@@ -140,7 +140,7 @@ def main(split_ratio=None, only_split=False):
                            read_image=False,
                            fix_bad_data=True)
 
-        VisualizeYOLODataset(d_y2, save_dir=os.path.join(cooking_dataset_dir, "vis"))()
+        # VisualizeYOLODataset(d_y2, save_dir=os.path.join(cooking_dataset_dir, "vis"))()
 
         dir_basename = os.path.basename(cooking_dataset_dir)
         cooked_dataset_dir = os.path.join(cooked_dir, dir_basename)
@@ -206,5 +206,39 @@ def main(split_ratio=None, only_split=False):
     # shutil.rmtree(stable_dir)
 
 
+def convert_coco2yolo_dataset(anno_dir, task="seg", cate=cate_stable, image_dirname="images", vis=False):
+    anno_dir = Path(anno_dir)
+    cate = convert_coco2yolo(anno_dir / "annotations/annotations.json", anno_dir, True)
+    yd = YOLODataset(
+        anno_dir,
+        task=task,
+        image_dirname=image_dirname,
+        categories=cate,
+        fix_bad_data=True
+    )
+    if vis:
+        VisualizeYOLODataset(
+            yd,
+            anno_dir / "vis",
+            line_width=3,
+            # text_line_width_scale=0.2
+        )()
+    return cate
+
+def crop_images(dir_path, dst_path, w, h):
+    CropImages(
+        Path(dir_path) / "images",
+        Path(dst_path) / "images",
+        w, h,
+        fmt="png",
+    )()
+
 if __name__ == "__main__":
-    main()
+    # main()
+    # convert_coco2yolo_dataset(r"E:\ds\Anomaly\anno\FOD_20260820", vis=True)
+    crop_images(
+        r"E:\ds\Anomaly\anno\FOD_20260820",
+        r"E:\ds\Anomaly\anno\FOD_20260820\crop960",
+        960,
+        900
+    )
