@@ -6,8 +6,8 @@ from pathlib import Path
 os.environ["PATH"] = r"E:\thirdparty\TensorRT\TensorRT-10.10.0.31\lib;" + os.environ["PATH"]
 
 from AITools import IMG_FORMATS, YOLODataset, VOCDataset, dump_yolo_dataset
-from AITools.comp.functions import generate_yolo_empty_labels, img2label_path, convert_voc2yolo, convert_yolo2coco, \
-    convert_yolo2voc
+from AITools.comp.functions import generate_yolo_empty_labels, img2label_path
+from AITools.comp.convert import convert_voc2yolo, convert_yolo2coco, convert_yolo2voc
 from AITools.comp.processor import VisualizeYOLODataset, CropImages
 
 date_num = int(datetime.now().strftime("%Y%m%d"))

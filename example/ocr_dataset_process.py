@@ -16,8 +16,9 @@ os.environ["PATH"] = r"F:\thirdparty\TensorRT\TensorRT-10.10.0.31\lib;" + os.env
 from AITools import IMG_FORMATS
 from AITools.comp.dataset import OCRDatasetV2, dump_ocr_dataset, OCRRECDatasetV2, OCRCLSDatasetV2
 from AITools.comp.functions import sanitize_filename, union_label, reverse_order_ocr_string, rotate_bbox_xyxyxyxy, \
-    imread, rotate_image_around_point, imwrite, convert_ocr2yolo, rotate_image_auto, rotate_bbox_xyxyxyxy_auto, \
+    imread, rotate_image_around_point, imwrite, rotate_image_auto, rotate_bbox_xyxyxyxy_auto, \
     order_rectangle_points
+from AITools.comp.convert import convert_ocr2yolo
 from AITools.comp.parser import JSONParser, YMLParser
 from AITools.comp.processor import VisualizeOCRDataset
 

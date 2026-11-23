@@ -21,9 +21,11 @@ AITools/            # Main package
   comp/             # Concrete components
     backend/        # Inference backends (trt.py -> TensorRTModel, onnx.py)
     dataset.py, functions.py, parser.py, processor.py, saver.py, evaluator.py
+    convert.py      # Dataset annotation and bounding-box format conversions
   apps/             # Higher-level applications (apps/pipeline/vision.py)
   utils/            # Helpers: plotting, property, compatibility, image2video, stitch_images
 crawler/            # Standalone paper/data crawling scripts (not part of the package)
+tools/              # Standalone image tools; doc/ contains the PySide GUI and large-image design
 docs/               # Design docs (written in Chinese)
 example/            # Runnable usage examples (deploy, dataset processing, etc.)
 tests/              # pytest tests (comp/, core/, web/, workflow/)

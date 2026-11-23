@@ -12,7 +12,8 @@ import numpy as np
 from tqdm import tqdm
 
 from AITools import IMG_FORMATS, convert_coco2yolo, YOLODataset
-from AITools.comp.functions import generate_yolo_empty_labels, convert_yolo2coco, img2label_path
+from AITools.comp.convert import convert_yolo2coco
+from AITools.comp.functions import generate_yolo_empty_labels, img2label_path
 from AITools.comp.processor import VisualizeYOLODataset
 
 

@@ -7,8 +7,9 @@ import cv2
 
 from AITools import dump_yolo_dataset, VOCDataset, convert_coco2yolo
 from AITools.comp.dataset import YOLODataset
+from AITools.comp.convert import convert_voc2yolo
 from AITools.comp.functions import are_axis_aligned_rectangles_intersecting, \
-    convert_voc2yolo, generate_yolo_empty_labels
+    generate_yolo_empty_labels
 from AITools.comp.processor import CropImages, VisualizeYOLODataset
 
 date_num = int(datetime.now().strftime("%Y%m%d"))
