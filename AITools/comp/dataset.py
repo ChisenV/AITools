@@ -7,7 +7,7 @@ import os
 import random
 import shutil
 import warnings
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import (
@@ -1170,7 +1170,11 @@ class SeparateDataset(IterableDataset):
         self._parse_root(root, with_image, image_dirname)
         self._parse_image_label()
 
-        if categories is None:
+        if categories is None and self.task == "cls":
+            names = sorted(set(self._label_map.values()))
+            self._cate_id2name = dict(enumerate(names))
+            self._cate_name2id = {name: index for index, name in self._cate_id2name.items()}
+        elif categories is None:
             with DoNotReadImage(self):
                 self.auto_collect_categories()
         else:
@@ -1179,7 +1183,12 @@ class SeparateDataset(IterableDataset):
             self._cate_name2id = categories if is_name2id else {v: k for k, v in categories.items()}
 
         with DoNotReadImage(self):
-            self.sample_info = self.collect_sample_info() if self._with_label else None
+            if not self._with_label:
+                self.sample_info = None
+            elif self.task == "cls":
+                self.sample_info = dict(Counter(self._label_map.values()))
+            else:
+                self.sample_info = self.collect_sample_info()
 
     @property
     def with_image(self):
@@ -1232,7 +1241,14 @@ class SeparateDataset(IterableDataset):
             if isinstance(root, list):
                 self._roots_map = {idx: r for idx, r in enumerate(root)}
             elif isinstance(root, (str, Path)):
-                if self.image_path_sep in str(root):
+                if self.task == "cls":
+                    directory = Path(root)
+                    image_directory = directory / image_dirname
+                    if image_directory.is_dir():
+                        directory = image_directory
+                    subdirectories = sorted(path for path in directory.iterdir() if path.is_dir())
+                    self._roots_map = dict(enumerate(subdirectories or [directory]))
+                elif self.image_path_sep in str(root):
                     self._roots_map = {0: Path(root)}
                 else:
                     self._roots_map = {0: Path(root) / image_dirname}
@@ -1266,7 +1282,7 @@ class SeparateDataset(IterableDataset):
                     label_path = self.img2label_path(image_path)
                     self._label_map[image_id] = os.path.basename(label_path) if os.path.exists(label_path) else None
                 elif self.with_label and self.task == "cls":
-                    category_name = os.path.basename(root)
+                    category_name = Path(root).name
                     self._label_map[image_id] = category_name
                 image_id += 1
 
@@ -1366,6 +1382,8 @@ class SeparateDataset(IterableDataset):
             image_path = os.path.join(root_path, image_name)
 
             if self.with_label:
+                if self.task == "cls":
+                    return image_path, self._label_map.get(index)
                 return image_path, self.img2label_path(image_path)
             return image_path, None
 
@@ -1375,8 +1393,9 @@ class SeparateDataset(IterableDataset):
         image_path, label_path = self._get_single_item(index)
         image = imread(image_path)
         label = None
-
-        if self.with_label and label_path and os.path.exists(label_path):
+        if self.task == "cls":
+            label = label_path
+        elif self.with_label and label_path and os.path.exists(label_path):
             label = self._parse_label_file(label_path, fix_data=self.fix_bad_data)
 
         if self.transformers:

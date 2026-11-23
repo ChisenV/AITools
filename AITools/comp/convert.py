@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import colorsys
 import math
 import os
 import shutil
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TYPE_CHECKING, Union
@@ -783,13 +785,39 @@ class _ImageAnnotations:
     height: int
     depth: int
     objects: List[_Shape]
+    flags: Dict[str, bool] = field(default_factory=dict)
+    source: Optional[Path] = None
+    image_data: Optional[str] = None
+
+
+_XJSON_TASKS = {
+    "detect": "detect",
+    "det": "detect",
+    "class": "class",
+    "cls": "class",
+    "classification": "class",
+    "segment": "segment",
+    "seg": "segment",
+    "segmentation": "segment",
+    "obb": "obb",
+}
+
+
+def _xjson_task(task: str) -> str:
+    try:
+        return _XJSON_TASKS[task]
+    except KeyError as error:
+        raise ValueError("task must be detect, class, segment or obb") from error
+
+
+def _validate_label(label: str) -> None:
+    if not isinstance(label, str) or not label.strip() or "\n" in label or "\r" in label:
+        raise ValueError("expected a non-empty, single-line label")
 
 
 def _read_shape(shape: dict, width: int, height: int) -> _Shape:
     label = shape["label"]
-    if not isinstance(label, str) or not label.strip() or "\n" in label or "\r" in label:
-        raise ValueError("expected a non-empty, single-line label")
-
+    _validate_label(label)
     shape_type = shape.get("shape_type", "polygon")
     points = shape["points"]
     valid_counts = {"circle": (2,), "rectangle": (2, 4), "rotation": (4,)}
@@ -804,7 +832,7 @@ def _read_shape(shape: dict, width: int, height: int) -> _Shape:
         or any(type(value) not in (int, float) or not math.isfinite(value) for value in point)
         for point in points
     ):
-        raise ValueError(f"invalid points for {shape_type!r}")
+        raise ValueError(f"invalid points for {shape_type!r}, points {points}")
 
     if shape_type == "circle":
         (cx, cy), (px, py) = points
@@ -833,7 +861,7 @@ def _xjson_paths(input_dir: _PathLike) -> List[Path]:
     return files
 
 
-def _read_xjson_files(files: Iterable[_PathLike]) -> List[_ImageAnnotations]:
+def _read_xjson_files(files: Iterable[_PathLike], task: str, skip_error_shape:bool = True) -> List[_ImageAnnotations]:
     images = []
     stems = set()
     for path in files:
@@ -851,50 +879,137 @@ def _read_xjson_files(files: Iterable[_PathLike]) -> List[_ImageAnnotations]:
             depth = data.get("imageDepth", 3)
             if any(type(size) is not int or size <= 0 for size in (width, height, depth)):
                 raise ValueError("expected positive integer image dimensions")
-            if not isinstance(data["shapes"], list):
-                raise ValueError("expected a list of shapes")
 
-            objects = []
-            for index, shape in enumerate(data["shapes"], start=1):
-                try:
-                    objects.append(_read_shape(shape, width, height))
-                except (KeyError, TypeError, ValueError) as error:
-                    raise ValueError(f"shape {index}: {error}") from error
+            image = _ImageAnnotations(filename, width, height, depth, [])
+            if task == "class":
+                image.flags = data.get("flags", {})
+                if not isinstance(image.flags, dict):
+                    raise ValueError("expected a dictionary of image-level flags")
+                for label, selected in image.flags.items():
+                    _validate_label(label)
+                    if type(selected) is not bool:
+                        raise ValueError(f"expected a boolean image-level flag for {label!r}")
+                image.source = path.parent / data["imagePath"].replace("\\", "/")
+                image.image_data = data.get("imageData")
+            else:
+                if not isinstance(data["shapes"], list):
+                    raise ValueError("expected a list of shapes")
+                for index, shape in enumerate(data["shapes"], start=1):
+                    try:
+                        image.objects.append(_read_shape(shape, width, height))
+                    except (KeyError, TypeError, ValueError) as error:
+                        if skip_error_shape:
+                            print(f"{path}: shape {index}: {error}")
+                        else:
+                            raise ValueError(f"shape {index}: {error}") from error
         except (KeyError, OSError, TypeError, ValueError) as error:
             raise ValueError(f"{path}: {error}") from error
 
         stems.add(stem)
-        images.append(_ImageAnnotations(filename, width, height, depth, objects))
+        images.append(image)
     return images
 
 
-def convert_xjson2yolo(input_dir: _PathLike, output_dir: _PathLike) -> None:
+def _xjson_labels(images: Sequence[_ImageAnnotations], task: str) -> List[str]:
+    if task == "class":
+        return sorted({label for image in images for label in image.flags})
+    return sorted({obj.label for image in images for obj in image.objects})
+
+
+def _validate_class_paths(labels: Sequence[str]) -> None:
+    if len({label.casefold() for label in labels}) != len(labels):
+        raise ValueError("class names must be distinct regardless of case")
+    for label in labels:
+        if (label in (".", "..") or label[-1] in ". " or PureWindowsPath(label).is_reserved()
+                or any(char in '<>:"/\\|?*' or ord(char) < 32 for char in label)):
+            raise ValueError(f"class name cannot be used in an output path: {label!r}")
+
+
+def _write_yolo_classes(
+    images: Sequence[_ImageAnnotations],
+    output_dir: Path,
+    image_dir: Optional[_PathLike],
+) -> None:
+    _validate_class_paths(_xjson_labels(images, "class"))
+    copies = []
+    for image in images:
+        selected = [label for label, enabled in image.flags.items() if enabled]
+        if len(selected) != 1:
+            raise ValueError(f"{image.filename}: YOLO classification requires exactly one true image flag")
+        target = output_dir / "images" / selected[0] / image.filename
+        source = Path(image_dir) / image.filename if image_dir is not None else image.source
+        if source is not None and source.is_file():
+            copies.append((source, target))
+        elif image.image_data:
+            try:
+                copies.append((base64.b64decode(image.image_data, validate=True), target))
+            except (binascii.Error, TypeError, ValueError) as error:
+                raise ValueError(f"{image.filename}: invalid embedded imageData") from error
+        else:
+            raise ValueError(f"{image.filename}: source image not found at {source}; specify image_dir")
+
+    for source, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(source, bytes):
+            target.write_bytes(source)
+        elif source.resolve() != target.resolve():
+            shutil.copy2(source, target)
+
+
+def _normalized_points(points: Sequence[Sequence[float]], image: _ImageAnnotations) -> List[float]:
+    return [value for x, y in points for value in (x / image.width, y / image.height)]
+
+
+def convert_xjson2yolo(
+    input_dir: _PathLike,
+    output_dir: _PathLike,
+    task: str = "detect",
+    *,
+    image_dir: Optional[_PathLike] = None,
+) -> None:
     """Write YOLO labels and their zero-based class mapping.
 
     Args:
         input_dir: Directory containing x-json annotation files.
-        output_dir: Directory for labels/ and classes.txt.
+        output_dir: Directory for labels/ and classes.txt, or images/ for classification.
+        task: One of detect, class, segment or obb (aliases det, cls and seg).
+        image_dir: Optional source image directory for classification. Otherwise use
+            the x-json imagePath relative to the annotation or embedded imageData.
     """
-    images = _read_xjson_files(_xjson_paths(input_dir))
+    task = _xjson_task(task)
+    images = _read_xjson_files(_xjson_paths(input_dir), task)
     output_dir = Path(output_dir)
-    classes = sorted({obj.label for image in images for obj in image.objects})
+    if task == "class":
+        _write_yolo_classes(images, output_dir, image_dir)
+        print(f"Wrote {len(images)} YOLO classification images to {output_dir / 'images'}")
+        return
+
+    classes = _xjson_labels(images, task)
     class_ids = {label: index for index, label in enumerate(classes)}
 
-    labels_dir = output_dir / "labels"
-    labels_dir.mkdir(parents=True, exist_ok=True)
+    labels_dir = output_dir if str(output_dir).endswith("labels") else output_dir / "labels"
+    labels = {}
     for image in images:
         lines = []
         for obj in image.objects:
-            x_min, y_min, x_max, y_max = obj.bounds
-            x_center = (x_min + x_max) / (2 * image.width)
-            y_center = (y_min + y_max) / (2 * image.height)
-            width = (x_max - x_min) / image.width
-            height = (y_max - y_min) / image.height
-            lines.append(
-                f"{class_ids[obj.label]} {x_center:.10g} {y_center:.10g} "
-                f"{width:.10g} {height:.10g}\n"
-            )
-        label_path = labels_dir / (Path(image.filename).stem + ".txt")
+            if task == "detect":
+                x_min, y_min, x_max, y_max = obj.bounds
+                values = (
+                    (x_min + x_max) / (2 * image.width),
+                    (y_min + y_max) / (2 * image.height),
+                    (x_max - x_min) / image.width,
+                    (y_max - y_min) / image.height,
+                )
+            elif task == "segment":
+                values = _normalized_points(_shape_outline(obj), image)
+            else:
+                _, corners = _oriented_box(obj, image)
+                values = _normalized_points(corners, image)
+            lines.append(f"{class_ids[obj.label]} " + " ".join(f"{v:.10g}" for v in values) + "\n")
+        labels[labels_dir / (Path(image.filename).stem + ".txt")] = lines
+
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    for label_path, lines in labels.items():
         label_path.write_text("".join(lines), encoding="utf-8")
 
     (output_dir / "classes.txt").write_text(
@@ -903,16 +1018,102 @@ def convert_xjson2yolo(input_dir: _PathLike, output_dir: _PathLike) -> None:
     print(f"Wrote {len(images)} YOLO label files to {labels_dir}")
 
 
-def convert_xjson2voc(input_dir: _PathLike, output_dir: _PathLike) -> None:
-    """Write one Pascal VOC annotation per image.
+def _write_voc_classes(images: Sequence[_ImageAnnotations], output_dir: Path) -> None:
+    classes = _xjson_labels(images, "class")
+    _validate_class_paths(classes)
+    sets_dir = output_dir / "ImageSets" / "Main"
+    sets_dir.mkdir(parents=True, exist_ok=True)
+    (sets_dir / "all.txt").write_text(
+        "".join(f"{Path(image.filename).stem}\n" for image in images), encoding="utf-8"
+    )
+    for label in classes:
+        rows = (
+            f"{Path(image.filename).stem} {1 if image.flags.get(label, False) else -1}\n"
+            for image in images
+        )
+        (sets_dir / f"{label}_all.txt").write_text("".join(rows), encoding="utf-8")
+
+
+def _voc_palette() -> List[int]:
+    # VOC stores class and instance IDs as PNG palette indices.
+    palette = []
+    for index in range(256):
+        rgb = [0, 0, 0]
+        for bit in range(8):
+            for channel in range(3):
+                rgb[channel] |= ((index >> (bit * 3 + channel)) & 1) << (7 - bit)
+        palette.extend(rgb)
+    return palette
+
+
+def _write_voc_masks(
+    image: _ImageAnnotations,
+    outlines: Sequence[Sequence[Sequence[float]]],
+    class_ids: Dict[str, int],
+    output_dir: Path,
+) -> None:
+    from PIL import Image, ImageDraw
+
+    palette = _voc_palette()
+    name = Path(image.filename).stem + ".png"
+    for dirname, indices in (
+        ("SegmentationClass", [class_ids[obj.label] for obj in image.objects]),
+        ("SegmentationObject", range(1, len(outlines) + 1)),
+    ):
+        mask = Image.new("P", (image.width, image.height))
+        mask.putpalette(palette)
+        draw = ImageDraw.Draw(mask)
+        for outline, index in zip(outlines, indices):
+            draw.polygon(outline, fill=index)
+        mask.save(output_dir / dirname / name)
+
+
+def _write_voc_outline(element: ET.Element, points: Sequence[Sequence[float]]) -> None:
+    polygon = ET.SubElement(element, "segmentation")
+    for index, (x, y) in enumerate(points, start=1):
+        ET.SubElement(polygon, f"x{index}").text = str(x)
+        ET.SubElement(polygon, f"y{index}").text = str(y)
+
+
+def convert_xjson2voc(input_dir: _PathLike, output_dir: _PathLike, task: str = "detect") -> None:
+    """Write Pascal VOC annotations for the selected task.
 
     Args:
         input_dir: Directory containing x-json annotation files.
-        output_dir: Directory for the Annotations/ folder.
+        output_dir: Directory for Annotations/, ImageSets/ or segmentation masks.
+        task: One of detect, class, segment or obb (aliases det, cls and seg).
     """
-    images = _read_xjson_files(_xjson_paths(input_dir))
+    task = _xjson_task(task)
+    images = _read_xjson_files(_xjson_paths(input_dir), task)
     output_dir = Path(output_dir)
-    annotations_dir = output_dir / "Annotations"
+    if task == "class":
+        _write_voc_classes(images, output_dir)
+        print(f"Wrote VOC classification sets to {output_dir / 'ImageSets' / 'Main'}")
+        return
+
+    annotations_dir = output_dir if str(output_dir).endswith("Annotations") else output_dir / "Annotations"
+    dataset_dir = annotations_dir.parent
+    outlines = {}
+    oriented_boxes = {}
+    class_ids = {}
+    if task == "segment":
+        class_ids = {label: index for index, label in enumerate(_xjson_labels(images, task), start=1)}
+        if len(class_ids) > 254 or any(len(image.objects) > 254 for image in images):
+            raise ValueError("indexed VOC masks support up to 254 classes and instances per image")
+        outlines = {image.filename: [_shape_outline(obj) for obj in image.objects] for image in images}
+        for directory in ("SegmentationClass", "SegmentationObject", "ImageSets/Segmentation"):
+            (dataset_dir / directory).mkdir(parents=True, exist_ok=True)
+        (dataset_dir / "SegmentationClass" / "classes.txt").write_text(
+            "".join(f"{label}\n" for label in class_ids), encoding="utf-8"
+        )
+        (dataset_dir / "ImageSets" / "Segmentation" / "all.txt").write_text(
+            "".join(f"{Path(image.filename).stem}\n" for image in images), encoding="utf-8"
+        )
+    elif task == "obb":
+        oriented_boxes = {
+            image.filename: [_oriented_box(obj, image) for obj in image.objects] for image in images
+        }
+
     annotations_dir.mkdir(parents=True, exist_ok=True)
     for image in images:
         annotation = ET.Element("annotation")
@@ -922,48 +1123,128 @@ def convert_xjson2voc(input_dir: _PathLike, output_dir: _PathLike) -> None:
         ET.SubElement(size, "width").text = str(image.width)
         ET.SubElement(size, "height").text = str(image.height)
         ET.SubElement(size, "depth").text = str(image.depth)
-        ET.SubElement(annotation, "segmented").text = "0"
+        ET.SubElement(annotation, "segmented").text = str(int(task == "segment"))
 
-        for obj in image.objects:
+        for index, obj in enumerate(image.objects):
             element = ET.SubElement(annotation, "object")
             ET.SubElement(element, "name").text = obj.label
             ET.SubElement(element, "pose").text = "Unspecified"
             ET.SubElement(element, "truncated").text = str(int(obj.truncated))
             ET.SubElement(element, "difficult").text = str(int(obj.difficult))
-            box = ET.SubElement(element, "bndbox")
-            x_min, y_min, x_max, y_max = obj.bounds
-            # VOC stores inclusive, one-based pixel indices.
-            ET.SubElement(box, "xmin").text = str(math.floor(x_min) + 1)
-            ET.SubElement(box, "ymin").text = str(math.floor(y_min) + 1)
-            ET.SubElement(box, "xmax").text = str(math.ceil(x_max))
-            ET.SubElement(box, "ymax").text = str(math.ceil(y_max))
+            if task == "obb":
+                (cx, cy, width, height, angle), corners = oriented_boxes[image.filename][index]
+                ET.SubElement(element, "type").text = "robndbox"
+                box = ET.SubElement(element, "robndbox")
+                for name, value in zip(("cx", "cy", "w", "h", "angle"),
+                                       (cx, cy, width, height, math.radians(angle))):
+                    ET.SubElement(box, name).text = str(value)
+                _write_voc_outline(element, corners)
+            else:
+                box = ET.SubElement(element, "bndbox")
+                bounds = obj.bounds
+                if task == "segment":
+                    outline = outlines[image.filename][index]
+                    bounds = quad_to_bbox(outline)
+                    _write_voc_outline(element, outline)
+                x_min, y_min, x_max, y_max = bounds
+                # VOC stores inclusive, one-based pixel indices.
+                ET.SubElement(box, "xmin").text = str(math.floor(x_min) + 1)
+                ET.SubElement(box, "ymin").text = str(math.floor(y_min) + 1)
+                ET.SubElement(box, "xmax").text = str(math.ceil(x_max))
+                ET.SubElement(box, "ymax").text = str(math.ceil(y_max))
 
         xml_path = annotations_dir / (Path(image.filename).stem + ".xml")
         ET.ElementTree(annotation).write(xml_path, encoding="utf-8", xml_declaration=True)
+        if task == "segment":
+            _write_voc_masks(image, outlines[image.filename], class_ids, dataset_dir)
 
     print(f"Wrote {len(images)} Pascal VOC annotation files to {annotations_dir}")
 
 
-def _coco_outline(obj: _Shape) -> List[float]:
-    points = obj.points
+def _rectangle_points(bounds: _Bounds) -> List[Tuple[float, float]]:
+    x_min, y_min, x_max, y_max = bounds
+    return [(x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max)]
+
+
+def _clip_outline(
+    points: List[Tuple[float, float]], bounds: _Bounds
+) -> List[Tuple[float, float]]:
+    # Sutherland-Hodgman clipping intersects polygon edges with the box sides.
+    x_min, y_min, x_max, y_max = bounds
+    for axis, limit, sign in ((0, x_min, 1), (0, x_max, -1), (1, y_min, 1), (1, y_max, -1)):
+        if not points:
+            break
+        outline = []
+        previous = points[-1]
+        previous_inside = (previous[axis] - limit) * sign >= 0
+        for current in points:
+            inside = (current[axis] - limit) * sign >= 0
+            if inside != previous_inside:
+                other = 1 - axis
+                ratio = (limit - previous[axis]) / (current[axis] - previous[axis])
+                cross = previous[other] + ratio * (current[other] - previous[other])
+                outline.append((limit, cross) if axis == 0 else (cross, limit))
+            if inside:
+                outline.append(current)
+            previous, previous_inside = current, inside
+        points = outline
+    return points
+
+
+def _polygon_area(points: List[Tuple[float, float]]) -> float:
+    edges = zip(points, points[1:] + points[:1])
+    return abs(sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in edges)) / 2
+
+
+def _shape_outline(obj: _Shape, *, keep_rotation_corners: bool = True) -> List[Tuple[float, float]]:
+    points = [(x, y) for x, y in obj.points]
     if obj.shape_type == "circle":
         (cx, cy), (px, py) = points
         radius = math.hypot(px - cx, py - cy)
         angles = [math.tau * index / 64 for index in range(64)]
         points = [(cx + radius * math.cos(angle), cy + radius * math.sin(angle)) for angle in angles]
     elif obj.shape_type == "rectangle" and len(points) == 2:
-        x_min, y_min, x_max, y_max = obj.bounds
-        points = [(x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max)]
+        return _rectangle_points(obj.bounds)
+
+    if obj.truncated:
+        if obj.shape_type == "rotation" and keep_rotation_corners:
+            # Keep one vertex per annotated corner even when a corner crosses the image edge.
+            x_min, y_min, x_max, y_max = obj.bounds
+            points = [(min(max(x, x_min), x_max), min(max(y, y_min), y_max)) for x, y in points]
+        else:
+            points = _clip_outline(points, obj.bounds)
+    if not _polygon_area(points):
+        raise ValueError(f"shape {obj.label!r} has no polygon area inside the image")
+    return points
+
+
+def _oriented_box(
+    obj: _Shape, image: _ImageAnnotations
+) -> Tuple[Tuple[float, float, float, float, float], List[Tuple[float, float]]]:
+    if obj.shape_type != "circle":
+        (cx, cy), (width, height), angle = rect = cv2.minAreaRect(
+            np.asarray(_shape_outline(obj, keep_rotation_corners=False), dtype=np.float32)
+        )
+        corners = cv2.boxPoints(rect).tolist()
+        tolerance = 1e-6 * max(image.width, image.height)
+        if width > 0 and height > 0 and all(
+            -tolerance <= x <= image.width + tolerance and -tolerance <= y <= image.height + tolerance
+            for x, y in corners
+        ):
+            corners = [(min(max(x, 0.0), image.width), min(max(y, 0.0), image.height)) for x, y in corners]
+            return (cx, cy, width, height, angle), corners
+
+    # A circle has no preferred orientation. Near the image edge, a horizontal
+    # box can enclose a clipped shape without putting corners outside the image.
     x_min, y_min, x_max, y_max = obj.bounds
-    outline = []
-    for x, y in points:
-        outline.extend((min(max(x, x_min), x_max), min(max(y, y_min), y_max)))
-    return outline
+    box = ((x_min + x_max) / 2, (y_min + y_max) / 2, x_max - x_min, y_max - y_min, 0.0)
+    return box, _rectangle_points(obj.bounds)
 
 
 def xjson_to_coco(
     json_files: Iterable[_PathLike],
     categories: Optional[Sequence[Dict[str, Any]]] = None,
+    task: str = "segment",
 ) -> Dict[str, Any]:
     """Build COCO annotations with EISeg category colors.
 
@@ -971,17 +1252,22 @@ def xjson_to_coco(
         json_files: Annotation file paths in the desired image order.
         categories: Optional EISeg category records with IDs, names and colors.
             When omitted, category IDs and colors are assigned in name order.
-            When supplied, only objects with the specified category names are exported.
+            When supplied, only annotations with the specified category names are exported.
+        task: One of detect, class, segment or obb (aliases det, cls and seg).
+            Class exports image-level category links. OBB keeps the standard
+            enclosing bbox and adds rbbox [cx, cy, width, height, angle_degrees]
+            in OpenCV image coordinates and a four-corner polygon.
 
     Returns:
-        A COCO dataset with bounding boxes and polygon segmentations.
+        A COCO dataset with task-specific annotations.
 
     Raises:
         ValueError: An annotation file is invalid.
     """
-    images = _read_xjson_files(json_files)
+    task = _xjson_task(task)
+    images = _read_xjson_files(json_files, task)
     if categories is None:
-        labels = sorted({obj.label for image in images for obj in image.objects})
+        labels = _xjson_labels(images, task)
         categories = []
         for index, label in enumerate(labels):
             rgb = colorsys.hsv_to_rgb(index * 0.61803398875 % 1, 0.75, 0.95)
@@ -994,6 +1280,7 @@ def xjson_to_coco(
 
     category_ids = {category["name"]: category["id"] for category in categories}
     coco = {"categories": list(categories), "images": [], "annotations": [], "info": "", "licenses": []}
+    annotations = coco["annotations"]
     for image_id, image in enumerate(images, start=1):
         coco["images"].append({
             "id": image_id,
@@ -1005,20 +1292,42 @@ def xjson_to_coco(
             "coco_url": "",
             "date_captured": "",
         })
+        if task == "class":
+            for label, selected in image.flags.items():
+                if selected and label in category_ids:
+                    annotations.append({
+                        "id": len(annotations) + 1,
+                        "image_id": image_id,
+                        "category_id": category_ids[label],
+                    })
+            continue
+
         for obj in image.objects:
             if obj.label not in category_ids:
                 continue
-            x_min, y_min, x_max, y_max = obj.bounds
+            bounds = obj.bounds
+            outline = []
+            rotated_box = None
+            if task == "segment":
+                outline = _shape_outline(obj)
+            elif task == "obb":
+                rotated_box, outline = _oriented_box(obj, image)
+            if outline:
+                bounds = quad_to_bbox(outline)
+            x_min, y_min, x_max, y_max = bounds
             width, height = x_max - x_min, y_max - y_min
-            coco["annotations"].append({
-                "id": len(coco["annotations"]) + 1,
+            annotation = {
+                "id": len(annotations) + 1,
                 "iscrowd": 0,
                 "image_id": image_id,
                 "category_id": category_ids[obj.label],
-                "segmentation": [_coco_outline(obj)],
-                "area": width * height,
+                "segmentation": [[value for point in outline for value in point]] if outline else [],
+                "area": _polygon_area(outline) if outline else width * height,
                 "bbox": [x_min, y_min, width, height],
-            })
+            }
+            if rotated_box is not None:
+                annotation["rbbox"] = list(rotated_box)
+            annotations.append(annotation)
     return coco
 
 
@@ -1026,18 +1335,20 @@ def convert_xjson2coco(
     input_dir: _PathLike,
     output_file: _PathLike,
     categories: Optional[Sequence[Dict[str, Any]]] = None,
+    task: str = "segment",
 ) -> Dict[str, Any]:
-    """Write x-json annotations to a single EISeg-compatible COCO file.
+    """Write x-json annotations to a single task-specific COCO file.
 
     Args:
         input_dir: Directory containing x-json annotation files.
         output_file: Path to the output COCO JSON.
         categories: Optional EISeg category records with IDs, names and colors.
+        task: One of detect, class, segment or obb (aliases det, cls and seg).
 
     Returns:
         The COCO dataset that was written.
     """
-    coco = xjson_to_coco(_xjson_paths(input_dir), categories)
+    coco = xjson_to_coco(_xjson_paths(input_dir), categories, task)
     output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)
     JSONParser.dump(coco, output_file, indent=None)

@@ -1,4 +1,4 @@
-"""Convert x-json annotations to EISeg-compatible COCO JSON."""
+"""Convert x-json annotations to COCO JSON, including EISeg segmentation."""
 
 from _xjson_cli import conversion_parser, convert
 
@@ -46,16 +46,16 @@ def _categories(preset):
     ]
 
 
-def convert_to_coco_format(json_files):
+def convert_to_coco_format(json_files, task: str = "segment"):
     """Build COCO data with the original foreign-object category preset."""
-    return convert.xjson_to_coco(json_files, _categories("foreign-object"))
+    return convert.xjson_to_coco(json_files, _categories("foreign-object"), task=task)
 
 
 main = convert.convert_xjson2coco
 
 
 if __name__ == "__main__":
-    parser = conversion_parser(__doc__, "data-coco/annotations.json", "--output-file")
+    parser = conversion_parser(__doc__, "data-coco/annotations.json", "--output-file", default_task="segment")
     parser.add_argument(
         "--preset", choices=EISEG_PRESETS,
         help="use fixed category IDs and colors (default: infer from labels)",
@@ -63,7 +63,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         categories = _categories(args.preset) if args.preset else None
-        coco = main(args.input_dir, args.output_file, categories)
+        coco = main(args.input_dir, args.output_file, categories, task=args.task)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Wrote {len(coco['annotations'])} COCO annotations to {args.output_file}")

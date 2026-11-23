@@ -4,10 +4,11 @@ from datetime import datetime
 from pathlib import Path
 
 import cv2
+from ldclient.impl.model import segment
 
 from AITools import dump_yolo_dataset, VOCDataset, convert_coco2yolo
 from AITools.comp.dataset import YOLODataset
-from AITools.comp.convert import convert_voc2yolo
+from AITools.comp.convert import convert_voc2yolo, convert_xjson2yolo
 from AITools.comp.functions import are_axis_aligned_rectangles_intersecting, \
     generate_yolo_empty_labels
 from AITools.comp.processor import CropImages, VisualizeYOLODataset
@@ -145,15 +146,17 @@ def process(only_split = False):
         dirname = Path(image_dir).parent
         image_path = os.path.join(dataset_raw, Path(image_dir))
         label_path = os.path.join(Path(image_path).parent, "labels")
-        annos_path = os.path.join(Path(image_path).parent, "annotations", "annotations.json")
-        if not os.path.exists(annos_path):
-            print("[not exist]", annos_path)
-            continue
-        convert_coco2yolo(
-            Path(image_path).parent / "Annotations" / "annotations.json",
-            save_dir=Path(image_path).parent,
-            use_segments=True,
-        )
+        coco_anno_json = Path(image_path).parent / "Annotations" / "annotations.json"
+        if not os.path.exists(coco_anno_json):
+            convert_xjson2yolo(
+                image_path, label_path, "segment"
+            )
+        else:
+            convert_coco2yolo(
+                coco_anno_json,
+                save_dir=Path(image_path).parent,
+                use_segments=True,
+            )
         generate_yolo_empty_labels(image_path, label_path)
 
         # d_y = YOLODataset(str(Path(image_path).parent),

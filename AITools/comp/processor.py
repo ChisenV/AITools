@@ -240,6 +240,7 @@ class VisualizeYOLODataset(BaseProcessor):
 
             F.plot_box_and_text_v2(
                 im,
+                box=[],
                 text=label,
                 lw=self.line_width,
                 text_lw_scale=self.text_line_width_scale,
@@ -1071,11 +1072,9 @@ class CropImagesV2(BaseProcessor):
         for y in ys:
             for x in xs:
                 x0, y0 = x, y
-
                 if self.cfg.random_offset:
                     stride_x = int(self.cfg.crop_width * (1 - self.cfg.overlap_ratio_x))
                     stride_y = int(self.cfg.crop_height * (1 - self.cfg.overlap_ratio_y))
-
                     dx = random.randint(
                         -int(stride_x * self.cfg.random_offset_ratio),
                         int(stride_x * self.cfg.random_offset_ratio)
@@ -1084,7 +1083,6 @@ class CropImagesV2(BaseProcessor):
                         -int(stride_y * self.cfg.random_offset_ratio),
                         int(stride_y * self.cfg.random_offset_ratio)
                     )
-
                     x0 += dx
                     y0 += dy
 
@@ -1095,9 +1093,7 @@ class CropImagesV2(BaseProcessor):
                     y0:y0+self.cfg.crop_height,
                     x0:x0+self.cfg.crop_width
                 ]
-
                 valid_ratio = (crop.shape[0] * crop.shape[1]) / (self.cfg.crop_width * self.cfg.crop_height)
-
                 if valid_ratio < self.cfg.valid_ratio:
                     continue
 
@@ -1107,51 +1103,19 @@ class CropImagesV2(BaseProcessor):
                     f"_y{y0}"
                     f".{self.cfg.output_format}"
                 )
-
                 save_path = output_dir / filename
-
                 self._save_image(crop, save_path)
-
                 count += 1
 
         print(f"{image_path.name} -> {count} patches")
 
     def _save_image(self, image, save_path):
-
         ext = self.cfg.output_format
-
         if ext in ("jpg", "jpeg"):
-            F.imwrite(
-                str(save_path),
-                image,
-                [
-                    cv2.IMWRITE_JPEG_QUALITY,
-                    self.cfg.jpg_quality
-                ]
-            )
-
+            F.imwrite(str(save_path),image,[cv2.IMWRITE_JPEG_QUALITY,self.cfg.jpg_quality])
         elif ext == "png":
-            F.imwrite(
-                str(save_path),
-                image,
-                [
-                    cv2.IMWRITE_PNG_COMPRESSION,
-                    3
-                ]
-            )
-
+            F.imwrite(str(save_path), image, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         elif ext == "webp":
-            F.imwrite(
-                str(save_path),
-                image,
-                [
-                    cv2.IMWRITE_WEBP_QUALITY,
-                    95
-                ]
-            )
-
+            F.imwrite(str(save_path), image, [cv2.IMWRITE_WEBP_QUALITY, 95])
         else:
-            F.imwrite(
-                str(save_path),
-                image
-            )
+            F.imwrite(str(save_path), image)

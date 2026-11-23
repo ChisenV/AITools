@@ -12,7 +12,8 @@ from AITools.comp import convert
 
 
 def conversion_parser(
-    description: str, output_name: str, output_flag: str = "--output-dir"
+    description: str, output_name: str, output_flag: str = "--output-dir",
+    default_task: str = "detect",
 ) -> argparse.ArgumentParser:
     """Build an argument parser with paths relative to the example directory."""
     parser = argparse.ArgumentParser(description=description)
@@ -23,5 +24,9 @@ def conversion_parser(
     parser.add_argument(
         output_flag, type=Path, default=EXAMPLE_DIR / output_name,
         help=f"output path (default: example/{output_name})",
+    )
+    parser.add_argument(
+        "--task", type=convert._xjson_task, choices=("detect", "class", "segment", "obb"),
+        default=default_task, help=f"annotation task (aliases: det, cls, seg; default: {default_task})",
     )
     return parser
