@@ -3,7 +3,7 @@ import hashlib
 import glob
 import os
 from pathlib import Path
-from typing import Union
+from typing import Union, List, Optional, Tuple
 from datetime import datetime, timedelta
 
 import cv2
@@ -334,6 +334,121 @@ def plot_box_and_text_v2(image, box, text: str = '', lw=None, text_lw_scale=0.5,
             cv2.rectangle(image, p1, p2, box_color, -1, cv2.LINE_AA)  # filled
         cv2.putText(image, text, (p1[0], p1[1] - 2 if outside else p1[1] + h + 2), font, lw * text_lw_scale,
                     text_color, thickness=tf, lineType=cv2.LINE_AA)
+    return image
+
+
+def plot_box_and_text_v3(
+    image: np.ndarray,
+    box: Optional[Union[List[int], np.ndarray]] = None,
+    text: str = '',
+    lw: Optional[int] = None,
+    text_lw_scale: float = 0.5,
+    box_color: Tuple[int, int, int] = (128, 128, 128),
+    text_color: Tuple[int, int, int] = (255, 255, 255),
+    font: int = cv2.FONT_HERSHEY_COMPLEX,
+    text_box: bool = False,
+    text_offset_x: int = 0,  # 改为绝对像素偏移
+    text_offset_y: int = 0,  # 改为绝对像素偏移
+    auto_anchor_top_left: bool = True
+) -> np.ndarray:
+    """
+    绘制边界框和文本（完善版）
+    :param image: 输入图像 (H, W, 3) 或 (H, W)
+    :param box: [x1, y1, x2, y2] 或 N个点 [N, 2]。若为None，文本画在左上角偏移位置
+    :param text: 要绘制的文本
+    :param lw: 线宽，默认根据图像尺寸自适应
+    :param text_lw_scale: 字体大小相对于线宽的比例
+    :param box_color: 框颜色 (B, G, R)
+    :param text_color: 文字颜色 (B, G, R)
+    :param font: OpenCV字体
+    :param text_box: 是否绘制文本背景框
+    :param text_offset_x: 文本相对于框左上角的X偏移量（像素）
+    :param text_offset_y: 文本相对于框左上角的Y偏移量（像素）
+    :param auto_anchor_top_left: 是否自动计算框的左上角作为文本锚点（推荐开启）
+    :return: 绘制后的图像
+    """
+    h, w = image.shape[:2]
+
+    # 1. 自适应线宽（修正：只取宽高，不含通道）
+    if lw is None:
+        lw = max(round((h + w) / 2 * 0.003), 1)
+    tf = max(lw - 1, 1)  # 字体粗细
+
+    # 2. 处理边界框，计算文本锚点 (anchor_x, anchor_y)
+    anchor_x, anchor_y = 0, 0  # 默认左上角
+    if box is not None and len(box) > 0:
+        # 统一转为 numpy 并 reshape
+        if not isinstance(box, np.ndarray):
+            pts = np.array(box, dtype=np.int32).reshape(-1, 2)
+        else:
+            pts = box.astype(np.int32).reshape(-1, 2)
+
+        # 绘制框
+        if pts.shape[0] == 2:  # 矩形 (x1,y1)-(x2,y2)
+            p1, p2 = pts[0, :], pts[1, :]
+            cv2.rectangle(image, tuple(p1), tuple(p2), box_color, thickness=max(lw, 2), lineType=cv2.LINE_AA)
+        elif pts.shape[0] >= 3:  # 多边形
+            cv2.polylines(image, [pts], True, box_color, thickness=max(lw, 2), lineType=cv2.LINE_AA)
+        else:
+            raise ValueError("box must have at least 2 points (rectangle) or 3+ points (polygon).")
+
+        # 关键修复：取所有顶点的最小 X 和 Y 作为文本锚点（真正的左上角）
+        if auto_anchor_top_left:
+            anchor_x = int(np.min(pts[:, 0]))
+            anchor_y = int(np.min(pts[:, 1]))
+        else:
+            anchor_x, anchor_y = pts[0, 0], pts[0, 1]
+    else:
+        # 若没有框，默认从 (0,0) 开始，但加上偏移量防止贴边
+        anchor_x, anchor_y = 0, 0
+
+    # 3. 绘制文本（如果存在）
+    if text:
+        # 修正：获取文字尺寸时必须使用传入的 font 变量
+        (tw, th), baseline = cv2.getTextSize(text, font, fontScale=lw * text_lw_scale, thickness=tf)[0]
+
+        # 加上用户指定的偏移量（现在是绝对像素）
+        pos_x = anchor_x + text_offset_x
+        pos_y = anchor_y + text_offset_y
+
+        # 4. 智能越界修正（防止文字画出图像边界）
+        # 默认想画在框外上方 (outside)
+        outside = (pos_y - th - 3) >= 0
+
+        if outside:
+            # 画在框上方：基线位置为 pos_y - baseline
+            text_origin = (pos_x, pos_y - baseline)
+            bg_p1 = (pos_x, pos_y - th - 3)
+            bg_p2 = (pos_x + tw, pos_y + 3)  # 修正矩形范围
+        else:
+            # 画在框下方（或内部）
+            text_origin = (pos_x, pos_y + th + baseline + 3)
+            bg_p1 = (pos_x, pos_y)
+            bg_p2 = (pos_x + tw, pos_y + th + 6)
+            # 如果下方也越界，强制压缩到图像底部内部
+            if text_origin[1] > h:
+                text_origin = (pos_x, h - baseline - 2)
+                bg_p1 = (pos_x, h - th - 6)
+                bg_p2 = (pos_x + tw, h)
+
+        # 修正背景框坐标防止为负
+        bg_p1 = (max(0, bg_p1[0]), max(0, bg_p1[1]))
+        bg_p2 = (min(w, bg_p2[0]), min(h, bg_p2[1]))
+
+        # 绘制背景框
+        if text_box:
+            cv2.rectangle(image, bg_p1, bg_p2, box_color, -1, cv2.LINE_AA)
+
+        # 防止文本原点超出图像左/上边界
+        text_origin = (max(0, text_origin[0]), max(0, text_origin[1]))
+        # 防止文本画到右侧外部（OpenCV putText 对右侧越界不会报错，但会截断，可不做强制处理）
+
+        cv2.putText(
+            image, text, text_origin, font,
+            lw * text_lw_scale, text_color,
+            thickness=tf, lineType=cv2.LINE_AA
+        )
+
     return image
 
 
