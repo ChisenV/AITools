@@ -511,14 +511,15 @@ class CropImages(BaseProcessor):
         baseline = F.imread(baseline_path)
         if image is None or baseline is None:
             raise ValueError(f"Failed to read image pair at manifest row {row_number}")
-        if image.shape[:2] != baseline.shape[:2]:
+        if image.shape[:2] != baseline.shape[:2] and strict:
             raise ValueError(
                 f"Image size mismatch at manifest row {row_number}: "
                 f"{image_path}={image.shape[:2]}, {baseline_path}={baseline.shape[:2]}"
             )
+        image_size = min(image.shape[0], baseline.shape[0]), min(image.shape[1], baseline.shape[1])
 
         rows = []
-        for x, y, crop_w, crop_h in self._iter_crop_boxes(image.shape[:2], strict):
+        for x, y, crop_w, crop_h in self._iter_crop_boxes(image_size, strict):
             image_output = self._dual_output_path(
                 image_path, dataset_root, output_root, x, y)
             baseline_output = self._dual_output_path(
@@ -536,7 +537,7 @@ class CropImages(BaseProcessor):
                     label_results[label_key] = self.deal_with_yolo_labels(
                         image_path,
                         image_output,
-                        image.shape[:2],
+                        image_size,
                         (x, y, crop_w, crop_h),
                         self.dump_empty,
                         orig_label_path=annotation_path,

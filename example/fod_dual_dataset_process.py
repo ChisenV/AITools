@@ -22,6 +22,7 @@ cate_stable = {
 
 # cat = {0: 'loutong', 1: 'xizhu', 2: 'teizhi', 3: 'feijian'}
 cat = {0: 'feijian', 1: 'xizhu',2: 'xizha', 3: 'teizhi', 4: 'loutong'}
+cat = {0: 'Entity', 1: 'SolderBall',2: 'SolderDross', 3: 'Paster', 4: 'ExposedCopper'}
 
 def convert_voc2yolo_dataset(anno_dir, task="det", cate=cate_stable, image_dirname="images", vis=False):
     anno_dir = Path(anno_dir)
@@ -117,11 +118,12 @@ def vis(dirs):
         with_label=True,
         image_dirname="images",
         label_dirname="labels",
-        categories=cat
+        categories=cat,
+        task="seg"
     )
     VisualizeYOLODataset(
         dy,
-        os.path.join(dirs if isinstance(dirs, str) else dirs[0], "vis"),
+        os.path.join(dirs, "vis"),
     )()
 
 def process(only_split = False):
@@ -129,7 +131,7 @@ def process(only_split = False):
     # cate = convert_voc2yolo_dataset(anno_dir, cate=cat, task="seg",image_dirname=r"images", vis=True)
     dataset_raw = r"E:\ds\Anomaly\FOD_V2_dual_images_anno"
     dataset_txt = rf"{dataset_raw}/图像裁剪方案.txt"
-    process_dir = Path(r"E:\ds\Anomaly\processedV2")
+    process_dir = Path(r"E:\ds\Anomaly\processedV3")
 
     with open(dataset_txt, "r", encoding="utf-8") as f:
         lines = f.readlines()
@@ -138,7 +140,10 @@ def process(only_split = False):
             break
         if i == 0:
             continue
-        line = line.strip().replace(" ", "").split(",")
+        line = line.strip().replace(" ", "")
+        if line.startswith("#"):
+            continue
+        line = line.split(",")
         if len(line) != 3:
             continue
         image_dir, image_prefix, crop_scheme = line
@@ -149,7 +154,7 @@ def process(only_split = False):
         coco_anno_json = Path(image_path).parent / "Annotations" / "annotations.json"
         if not os.path.exists(coco_anno_json):
             convert_xjson2yolo(
-                image_path, label_path, "segment"
+                image_path, label_path, "segment", cat
             )
         else:
             convert_coco2yolo(
@@ -185,11 +190,12 @@ def process(only_split = False):
             "images",
             w=w,h=h
         )
+        vis(process_dir / dirname)
 
     # d = r"D:\WXWork\1688856196451158\Cache\File\2026-08\V6.1待标注6"
     # convert_voc2yolo_dataset(d, task="obb", cate=None, vis=True)
 
-    # vis(r"E:\ds\Anomaly\V2_dual_images\FOD_005")
 
 if __name__ == "__main__":
-    process()
+    # process()
+    vis(r"E:\ds\Anomaly\FOD_V2_dual_images_anno\FOD_004_panel_002")

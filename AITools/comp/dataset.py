@@ -1130,11 +1130,9 @@ class SeparateDataset(IterableDataset):
     ):
         """
         Args:
-            root: root path of dataset.
-                If root is a str or Path, it will be regarded as the root path of dataset,
-                complete image path is root + image_dirname, complete label path is root + label_dirname;
-                if root is a list, the complete image path is root[i], the complete label path is
-                root[i].replace(image_dirname, label_dirname)
+            root: Dataset root, an image directory, or a list of image directories.
+                Images are discovered recursively. Annotation files mirror image
+                subdirectories under the label directory.
             with_image: whether the dataset contains images.
             with_label: whether the dataset contains labels.
             image_dirname: the name of image directory.
@@ -1236,6 +1234,21 @@ class SeparateDataset(IterableDataset):
     def img2label_path(self, image_path, label_postfix=".txt"):
         raise NotImplementedError
 
+    def _replace_image_dir(self, image_path: str, label_postfix: str) -> str:
+        normalized_path = os.path.normpath(image_path)
+        path_parts = (os.sep + normalized_path).rsplit(self.image_path_sep, 1)
+        label_path = self.label_path_sep.join(path_parts)[1:]
+        return os.path.splitext(label_path)[0] + label_postfix
+
+    def _get_label_path(self, root: Union[str, Path], image_name: str) -> str:
+        subdirectory, filename = os.path.split(image_name)
+        # Resolve the label tree before adding subdirectories that may repeat image_dirname.
+        label_path = self.img2label_path(os.path.join(root, filename))
+        if not subdirectory:
+            return label_path
+        label_dir, label_name = os.path.split(label_path)
+        return os.path.join(label_dir, subdirectory, label_name)
+
     def _parse_root(self, root, with_image, image_dirname):
         if with_image:
             if isinstance(root, list):
@@ -1248,7 +1261,7 @@ class SeparateDataset(IterableDataset):
                         directory = image_directory
                     subdirectories = sorted(path for path in directory.iterdir() if path.is_dir())
                     self._roots_map = dict(enumerate(subdirectories or [directory]))
-                elif self.image_path_sep in str(root):
+                elif self.image_path_sep in f"{os.sep}{os.path.normpath(str(root))}{os.sep}":
                     self._roots_map = {0: Path(root)}
                 else:
                     self._roots_map = {0: Path(root) / image_dirname}
@@ -1268,23 +1281,28 @@ class SeparateDataset(IterableDataset):
                                  "if root is None, an empty dataset object is declared.")
 
     def _parse_image_label(self):
+        if not self.with_image:
+            return
+
+        def raise_walk_error(error: OSError) -> None:
+            raise error
+
         image_id = 0
         for idx, root in self._roots_map.items():
-            if not self.with_image:
-                return
-            for image_name in os.listdir(root):
-                if not image_name.endswith(tuple(IMG_FORMATS)):
-                    continue
-                self._image_map[image_id] = image_name
-                self._place_map[image_id] = idx
-                if self.with_label and self.task != "cls":
-                    image_path = os.path.join(root, image_name)
-                    label_path = self.img2label_path(image_path)
-                    self._label_map[image_id] = os.path.basename(label_path) if os.path.exists(label_path) else None
-                elif self.with_label and self.task == "cls":
-                    category_name = Path(root).name
-                    self._label_map[image_id] = category_name
-                image_id += 1
+            for directory, _, filenames in os.walk(root, onerror=raise_walk_error):
+                subdirectory = os.path.relpath(directory, root)
+                for filename in filenames:
+                    if os.path.splitext(filename)[1][1:].lower() not in IMG_FORMATS:
+                        continue
+                    image_name = filename if subdirectory == os.curdir else os.path.join(subdirectory, filename)
+                    self._image_map[image_id] = image_name
+                    self._place_map[image_id] = idx
+                    if self.with_label and self.task != "cls":
+                        label_path = self._get_label_path(root, image_name)
+                        self._label_map[image_id] = os.path.basename(label_path) if os.path.exists(label_path) else None
+                    elif self.with_label:
+                        self._label_map[image_id] = Path(root).name
+                    image_id += 1
 
     def __iter__(self) -> Iterator[T_co]:
         self._index = self._begin
@@ -1384,7 +1402,7 @@ class SeparateDataset(IterableDataset):
             if self.with_label:
                 if self.task == "cls":
                     return image_path, self._label_map.get(index)
-                return image_path, self.img2label_path(image_path)
+                return image_path, self._get_label_path(root_path, image_name)
             return image_path, None
 
         raise IndexError(f"Index {index} is out of the valid range")
@@ -1615,7 +1633,7 @@ class YOLODataset(SeparateDataset):
         super().__init__(*args, image_dirname=image_dirname, label_dirname=label_dirname, **kwargs)
 
     def img2label_path(self, image_path, label_postfix=".txt"):
-        return self.label_path_sep.join(image_path.rsplit(self.image_path_sep, 1)).rsplit(".", 1)[0] + label_postfix
+        return self._replace_image_dir(image_path, label_postfix)
 
     def _parse_label_file(self, label_path, encoding='utf-8', fix_data=False):
         """
@@ -1825,9 +1843,20 @@ def dump_yolo_dataset(
 ):
     if not dataset:
         raise ValueError("Dataset is empty.")
+
+    def _copy(src, dst):
+        dst_dir = os.path.dirname(dst)
+        os.makedirs(dst_dir, exist_ok=True)
+        shutil.copy(src, dst)
+
+    def _move(src, dst):
+        dst_dir = os.path.dirname(dst)
+        os.makedirs(dst_dir, exist_ok=True)
+        shutil.move(src, dst)
+
     op = {
-        "copy": shutil.copy,
-        "move": shutil.move
+        "copy": _copy,
+        "move": _move
     }
     if isinstance(image_file_op, str):
         img_op = op[image_file_op]
@@ -1861,13 +1890,13 @@ def dump_yolo_dataset(
             if os.path.exists(new_image_path) or os.path.exists(new_label_path):
                 print("Exists:", new_image_path, new_label_path)
                 continue
-            new_image_dir = os.path.dirname(new_image_path)
-            os.makedirs(new_image_dir, exist_ok=True)
-            extra_kwargs = dict(idx=idx, image_name=image_name)
+            # new_image_dir = os.path.dirname(new_image_path)
+            # os.makedirs(new_image_dir, exist_ok=True)
+            extra_kwargs = dict(idx=idx, image_name=image_name, iterator=iterator)
             img_op(old_image_path, new_image_path, **_filter_kwargs(img_op, extra_kwargs))
             if dataset.with_label:
-                new_label_dir = os.path.dirname(new_label_path)
-                os.makedirs(new_label_dir, exist_ok=True)
+                # new_label_dir = os.path.dirname(new_label_path)
+                # os.makedirs(new_label_dir, exist_ok=True)
                 lab_op(old_label_path, new_label_path, **_filter_kwargs(lab_op, extra_kwargs))
     except Exception as e:
         raise e
@@ -1920,7 +1949,7 @@ class VOCDataset(SeparateDataset):
         super().__init__(*args, label_dirname=label_dirname, **kwargs)
 
     def img2label_path(self, image_path, label_postfix=".xml"):
-        return self.label_path_sep.join(image_path.rsplit(self.image_path_sep, 1)).rsplit(".", 1)[0] + label_postfix
+        return self._replace_image_dir(image_path, label_postfix)
 
     def _parse_label_file(self, label_path, fix_data=False):
         """

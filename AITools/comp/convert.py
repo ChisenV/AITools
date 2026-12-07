@@ -899,7 +899,7 @@ def _read_xjson_files(files: Iterable[_PathLike], task: str, skip_error_shape:bo
                         image.objects.append(_read_shape(shape, width, height))
                     except (KeyError, TypeError, ValueError) as error:
                         if skip_error_shape:
-                            print(f"{path}: shape {index}: {error}")
+                            print(f"Skipped {path}: shape {index}: {error}")
                         else:
                             raise ValueError(f"shape {index}: {error}") from error
         except (KeyError, OSError, TypeError, ValueError) as error:
@@ -964,6 +964,7 @@ def convert_xjson2yolo(
     input_dir: _PathLike,
     output_dir: _PathLike,
     task: str = "detect",
+    cate: dict[int, str] = {},
     *,
     image_dir: Optional[_PathLike] = None,
 ) -> None:
@@ -973,6 +974,7 @@ def convert_xjson2yolo(
         input_dir: Directory containing x-json annotation files.
         output_dir: Directory for labels/ and classes.txt, or images/ for classification.
         task: One of detect, class, segment or obb (aliases det, cls and seg).
+        cate: dst cate.
         image_dir: Optional source image directory for classification. Otherwise use
             the x-json imagePath relative to the annotation or embedded imageData.
     """
@@ -983,9 +985,10 @@ def convert_xjson2yolo(
         _write_yolo_classes(images, output_dir, image_dir)
         print(f"Wrote {len(images)} YOLO classification images to {output_dir / 'images'}")
         return
+    cate: dict[str, int] = {name: i for i, name in cate.items()}
 
     classes = _xjson_labels(images, task)
-    class_ids = {label: index for index, label in enumerate(classes)}
+    class_ids = {label: cate[label] for label in classes}
 
     labels_dir = output_dir if str(output_dir).endswith("labels") else output_dir / "labels"
     labels = {}
